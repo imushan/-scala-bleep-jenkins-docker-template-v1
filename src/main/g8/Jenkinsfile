@@ -1,0 +1,196 @@
+pipeline {
+    agent {
+        docker { 
+            image 'eclipse-temurin:17-jdk-jammy'
+            args '-v /var/run/docker.sock:/var/run/docker.sock -v /root/.cache/coursier:/root/.cache/coursier -v /root/.bleep:/root/.bleep'
+        }
+    }
+
+    environment {
+        APP_NAME   = "$name;format="normalize"$"
+        IMAGE_NAME = "\${APP_NAME}:v\${BUILD_NUMBER}"
+        ACR_REGISTRY = "$acr_registry$"
+        ACR_NAMESPACE = "$acr_namespace$"
+        ACR_FULL_NAME = "\${ACR_REGISTRY}/\${ACR_NAMESPACE}/\${APP_NAME}"
+        ACR_CREDENTIALS_ID = "acr-credentials"
+        WECHAT_ROBOT_ID = "$wechat_robot_id$"
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                git branch: 'master', url: '$git_repo$', credentialsId: '$git_credentials_id$'
+            }
+        }
+
+        stage('Build with Bleep') {
+            steps {
+                sh """
+                # 1. 下载 Bleep
+                if [ ! -f "./bleep" ]; then
+                    curl -fL "https://github.com/coursier/launchers/raw/master/cs-x86_64-pc-linux.gz" | gzip -d > cs
+                    chmod +x ./cs
+                    ./cs install --install-dir . --channel https://raw.githubusercontent.com/oyvindberg/bleep/master/coursier-channel.json bleep
+                    chmod +x ./bleep
+                fi
+
+                # 2. 生成产物
+                ./bleep my-dist
+
+                # 3. 核心优化：分拣 JAR 包
+                echo "正在优化分层逻辑..."
+                mkdir -p out/lib_deps out/lib_app
+                
+                # 将包含项目名称的 jar（你的代码）移到 lib_app
+                # 将不包含项目名称的（第三方依赖）移到 lib_deps
+                mv out/lib/$name;format="normalize"$.jar out/lib_app/ 2>/dev/null || true
+                mv out/lib/*.jar out/lib_deps/ 2>/dev/null || true
+                
+                echo "分拣完成：代码层 \$(ls out/lib_app | wc -l) 个文件，依赖层 \$(ls out/lib_deps | wc -l) 个文件"
+                """
+            }
+        }
+
+        stage('Dockerize') {
+            steps {
+                sh """
+                echo "开始构建镜像：\${IMAGE_NAME}"
+                
+                # 直接使用优化后的目录结构构建
+                docker build -t \${IMAGE_NAME} .
+                docker tag \${IMAGE_NAME} \${APP_NAME}:latest
+                
+                echo "镜像构建完成！"
+                """
+            }
+        }
+
+        stage('Push to ACR') {
+            steps {
+                script {
+                    withCredentials([usernamePassword(credentialsId: env.ACR_CREDENTIALS_ID,
+                                                     usernameVariable: 'ACR_USERNAME',
+                                                     passwordVariable: 'ACR_PASSWORD')]) {
+                        sh """
+                        echo "登录阿里云镜像仓库..."
+                        echo "\${ACR_PASSWORD}" | docker login --username=\${ACR_USERNAME} \${ACR_REGISTRY} --password-stdin
+                        
+                        echo "标记镜像：\${ACR_FULL_NAME}:v\${BUILD_NUMBER}"
+                        docker tag \${IMAGE_NAME} \${ACR_FULL_NAME}:v\${BUILD_NUMBER}
+                        docker tag \${IMAGE_NAME} \${ACR_FULL_NAME}:latest
+                        
+                        echo "推送镜像到阿里云..."
+                        docker push \${ACR_FULL_NAME}:v\${BUILD_NUMBER}
+                        docker push \${ACR_FULL_NAME}:latest
+                        
+                        echo "获取镜像 ID..."
+                        IMAGE_ID=\$(docker inspect --format='{{.Id}' \${ACR_FULL_NAME}:v\${BUILD_NUMBER})
+                        echo "ImageId: \${IMAGE_ID}"
+                        
+                        echo "推送完成！镜像地址：\${ACR_FULL_NAME}:v\${BUILD_NUMBER}"
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Cleanup') {
+            steps {
+                sh """
+                echo "执行精准清理..."
+                
+                # 1. 清理 APP_NAME 格式的旧镜像（保留最新 2 个版本）
+                docker images \${APP_NAME} --format '{{.Repository}:{{.Tag}' | grep -v 'latest' | sort -t':' -k2 -n | head -n -2 | xargs -r docker rmi || true
+                
+                # 2. 清理 ACR_FULL_NAME 格式的旧镜像（保留最新 1 个版本）
+                docker images \${ACR_FULL_NAME} --format '{{.Repository}:{{.Tag}' | grep -v 'latest' | sort -t':' -k2 -n | head -n -1 | xargs -r docker rmi || true
+                
+                # 3. 清理悬空镜像
+                docker image prune -f
+                """
+            }
+        }
+    }
+    
+    post {
+        success {
+            wxwork(
+                robot: env.WECHAT_ROBOT_ID,
+                type: 'markdown',
+                at: ['$wechat_at$'],
+                text: [
+                    '## 🎉 构建成功',
+                    '',
+                    '- **项目**: ' + env.JOB_NAME,
+                    '- **构建号**: #' + env.BUILD_NUMBER,
+                    '- **提交信息**: ' + env.GIT_COMMIT_MSG,
+                    '- **提交作者**: ' + env.GIT_COMMIT_AUTHOR,
+                    '- **镜像地址**: ' + env.ACR_FULL_NAME + ':v' + env.BUILD_NUMBER,
+                    '- **构建时长**: ' + currentBuild.durationString,
+                    '',
+                    '> 点击查看详情：[' + env.BUILD_URL + '](' + env.BUILD_URL + ')'
+                ]
+            )
+        }
+        failure {
+            wxwork(
+                robot: env.WECHAT_ROBOT_ID,
+                type: 'markdown',
+                at: ['$wechat_at$'],
+                text: [
+                    '## 🚨 构建失败',
+                    '',
+                    '- **项目**: ' + env.JOB_NAME,
+                    '- **构建号**: #' + env.BUILD_NUMBER,
+                    '- **提交信息**: ' + env.GIT_COMMIT_MSG,
+                    '- **提交作者**: ' + env.GIT_COMMIT_AUTHOR,
+                    '- **失败阶段**: ' + currentBuild.stageName,
+                    '',
+                    '> 点击查看日志：[' + env.BUILD_URL + 'console](' + env.BUILD_URL + 'console)'
+                ]
+            )
+        }
+        unstable {
+            wxwork(
+                robot: env.WECHAT_ROBOT_ID,
+                type: 'markdown',
+                at: ['$wechat_at$'],
+                text: [
+                    '## ⚠️ 构建不稳定',
+                    '',
+                    '- **项目**: ' + env.JOB_NAME,
+                    '- **构建号**: #' + env.BUILD_NUMBER,
+                    '- **提交信息**: ' + env.GIT_COMMIT_MSG,
+                    '- **提交作者**: ' + env.GIT_COMMIT_AUTHOR,
+                    '',
+                    '> 请检查测试报告'
+                ]
+            )
+        }
+        always {
+            script {
+                // 使用 Jenkins changelog 获取 Git 提交信息
+                def commitMsg = ''
+                def commitAuthor = ''
+                
+                if (currentBuild.changeSets && !currentBuild.changeSets.isEmpty()) {
+                    def changeSet = currentBuild.changeSets[0]
+                    if (changeSet.items && changeSet.items.length > 0) {
+                        def commit = changeSet.items[0]
+                        commitMsg = commit.msg.trim().split('\\n')[0]
+                        commitAuthor = commit.author.toString()
+                    }
+                }
+                
+                env.GIT_COMMIT_MSG = commitMsg ?: '无变更记录'
+                env.GIT_COMMIT_AUTHOR = commitAuthor ?: '未知'
+                
+                try {
+                    sh "docker logout \${ACR_REGISTRY} || true"
+                } catch (Exception e) {
+                    echo "清理时出错：\${e.getMessage()}"
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,38 @@
+\$schema: https://raw.githubusercontent.com/oyvindberg/bleep/master/schema.json
+\$version: 0.0.14
+jvm:
+  name: graalvm-community:17
+
+projects:
+  $name;format="normalize"$:
+    dependencies:
+      - org.typelevel::cats-effect:3.5.4
+    extends: template-common
+    platform:
+      mainClass: $mainClass$
+
+  scripts:
+    extends: template-common
+    dependencies:
+      - build.bleep::bleep-core:0.0.14
+      - com.lihaoyi::os-lib:0.11.3
+
+  tests:
+    dependencies: org.scalatest::scalatest:3.2.19
+    dependsOn: $name;format="normalize"$
+    extends: template-common
+    isTestProject: true
+
+templates:
+  template-common:
+    platform:
+      name: jvm
+    scala:
+      options: -encoding utf8 -feature -unchecked
+      strict: true
+      version: $scala_version$
+
+scripts:
+  my-dist:
+    main: bleep.scripts.CustomDist
+    project: scripts
